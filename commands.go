@@ -272,6 +272,9 @@ func cmdFind(parentCtx context.Context, args []string) error {
 		return nil
 	}
 	hints := []string{}
+	if totalI < 0 && len(docs) >= *limit {
+		hints = append(hints, fmt.Sprintf("Reached --limit %d: more documents may match; raise it, or add --count for the total", *limit))
+	}
 	if totalI > len(docs) {
 		hints = append(hints, fmt.Sprintf("Increase --limit (currently %d) to see more of the %d total", *limit, totalI))
 	}

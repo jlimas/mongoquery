@@ -59,11 +59,13 @@ func registerQuery(fs *flag.FlagSet, q *queryFlags, timeout int) {
 // applyLimits enforces the environment's limits on the parsed flags.
 func (q *queryFlags) applyLimits() error {
 	l, err := loadLimits()
-	if err == nil && q.allowScan && !l.allowScan {
-		err = fmt.Errorf("--allow-scan is disabled here (MONGOQUERY_ALLOW_SCAN)")
-	}
 	if err != nil {
 		printError(err.Error(), "")
+		return err
+	}
+	if q.allowScan && !l.allowScan {
+		err := fmt.Errorf("--allow-scan is disabled here (MONGOQUERY_ALLOW_SCAN)")
+		printError(err.Error(), narrowHelp)
 		return err
 	}
 	if l.maxTimeout > 0 && q.timeout > l.maxTimeout {

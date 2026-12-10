@@ -210,7 +210,8 @@ Limits and timeouts must be positive; skip must be nonnegative. Aggregation
 `--limit` caps client-side output, not the work required by the pipeline. Put
 appropriate `$match`, `$project`, and `$limit` stages in the pipeline to reduce
 server work where semantics allow. Find queries do not compute an exact total
-unless `--count` is supplied.
+unless `--count` is supplied; text output says when `--limit` was reached. JSON
+output doesn't, so compare the number of documents with your `--limit`.
 
 ```sh
 mongoquery aggregate --env staging --service orders --collection orders \

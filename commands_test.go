@@ -219,3 +219,23 @@ func TestFindCountIsOptIn(t *testing.T) {
 		})
 	}
 }
+
+func TestFindSaysWhenThePageIsFull(t *testing.T) {
+	const notice = "more documents may match"
+	for _, tt := range []struct {
+		flags []string
+		want  bool
+	}{
+		{[]string{"--limit", "1"}, true}, // the stub returns one document
+		{[]string{"--limit", "2"}, false},
+		{[]string{"--limit", "1", "--count"}, false}, // the total says it
+		{[]string{"--limit", "1", "--format", "json"}, false},
+	} {
+		newMongoStub(t, false)
+		args := append([]string{"--env", "test", "--service", "app", "--collection", "users"}, tt.flags...)
+		stdout, _, err := captureCommand(t, func() error { return cmdFind(context.Background(), args) })
+		if err != nil || strings.Contains(stdout, notice) != tt.want {
+			t.Errorf("%v: want notice %v, got %q (%v)", tt.flags, tt.want, stdout, err)
+		}
+	}
+}

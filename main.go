@@ -22,6 +22,9 @@ func run(args []string) (err error) {
 			err = nil
 		}
 	}()
+	// Writing to a closed pipe must fail, not kill the process: a caller that
+	// disconnects would leave its query running on the server.
+	signal.Ignore(syscall.SIGPIPE)
 	// A signal cancels ctx, and the command then ends its query on the server.
 	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
 	if !signal.Ignored(syscall.SIGHUP) { // as under nohup
