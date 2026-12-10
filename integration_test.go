@@ -6,9 +6,12 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -273,4 +276,35 @@ func TestReadsFromSecondary(t *testing.T) {
 		}
 	}
 	commandHook = nil
+}
+
+// When a remote caller disconnects, the pipes to it close too. Reporting the
+// error then must not kill the process before it ends the query.
+func TestStoppingWithClosedOutputEndsQueryOnServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs SIGTERM")
+	}
+	admin := useMongo(t)
+	bin := filepath.Join(t.TempDir(), "mongoquery")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	cmd := exec.Command(bin, query("aggregate", "big", "--pipeline", slowPipeline)...)
+	cmd.Stdout, cmd.Stderr = writer, writer
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+	waitRunning(t, admin, true, 10*time.Second)
+	reader.Close()
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	waitRunning(t, admin, false, 3*time.Second)
 }

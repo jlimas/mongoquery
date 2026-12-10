@@ -205,10 +205,12 @@ func failure(op string, err error, timeoutSec int) string {
 	return fmt.Sprintf("%s failed: %s", op, err)
 }
 
+const narrowHelp = "Filter on an indexed field, narrow the range, or fetch ids first and query them with $in"
+
 // failureHelp suggests what to do about a failed query; otherwise is the hint
 // for an error from the server.
 func failureHelp(err error, otherwise string) string {
-	narrow := "Filter on an indexed field, narrow the range, or fetch ids first and query them with $in"
+	narrow := narrowHelp
 	switch {
 	case isScan(err):
 		if l, err := loadLimits(); err == nil && l.allowScan {
