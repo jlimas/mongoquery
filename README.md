@@ -46,7 +46,7 @@ verify it against `checksums.txt`, and put `mongoquery.exe` on your `PATH`.
 Binary installation and the Homebrew formula become available with the first
 published CalVer release. `mongoquery --version` shows the installed release.
 
-### From source (requires Go 1.27.4+)
+### From source (requires Go 1.27.5+)
 
 ```sh
 git clone https://github.com/jlimas/mongoquery.git

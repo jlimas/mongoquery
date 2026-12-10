@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-- `make build` — compile `./mongoquery` (Go 1.27.4+).
+- `make build` — compile `./mongoquery` (Go 1.27.5+).
 - `make install` — install to `$HOME/.local/bin` (override with `PREFIX=...`).
 - `make run ARGS='find --env staging ...'` — build and run with arguments.
 - `make fmt` / `make vet` / `make test` / `make tidy` — standard Go workflow targets.
