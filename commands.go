@@ -10,8 +10,6 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
 type targetFlags struct {
@@ -70,28 +68,6 @@ func collectDocuments(ctx context.Context, cursor *mongo.Cursor, limit int) ([]b
 		return nil, err
 	}
 	return docs, nil
-}
-
-// connect opens a Mongo client and returns the resolved database handle.
-func connect(ctx context.Context, cfg *Config, env, service string) (*mongo.Client, *mongo.Database, error) {
-	svc, err := cfg.resolve(env, service)
-	if err != nil {
-		return nil, nil, err
-	}
-	opts := options.Client().ApplyURI(svc.URI).SetReadPreference(readpref.SecondaryPreferred())
-	client, err := mongo.Connect(opts)
-	if err != nil {
-		return nil, nil, fmt.Errorf("connect failed: %w", err)
-	}
-	dbName := svc.Database
-	if dbName == "" {
-		dbName = parseDBFromURI(svc.URI)
-	}
-	if dbName == "" {
-		_ = client.Disconnect(ctx)
-		return nil, nil, fmt.Errorf("no database in uri or config for %s/%s", env, service)
-	}
-	return client, client.Database(dbName), nil
 }
 
 // parseDBFromURI extracts the database name from a Mongo URI.
@@ -168,7 +144,8 @@ func cmdFind(parentCtx context.Context, args []string) error {
 	fields := fs.String("fields", "", "comma-separated top-level fields to display")
 	full := fs.Bool("full", false, "do not truncate string values")
 	format := fs.String("format", "text", "output format: text or canonical Extended JSON (json)")
-	timeoutSec := fs.Int("timeout", 30, "query timeout in seconds")
+	var q queryFlags
+	registerQuery(fs, &q, 30)
 	fs.Usage = func() { findUsage() }
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -176,7 +153,7 @@ func cmdFind(parentCtx context.Context, args []string) error {
 	if err := validateFormat(*format); err != nil {
 		return err
 	}
-	if err := validateBounds(*timeoutSec, *limit, *skip); err != nil {
+	if err := validateBounds(q.timeout, *limit, *skip); err != nil {
 		printError(err.Error(), "")
 		return err
 	}
@@ -208,46 +185,67 @@ func cmdFind(parentCtx context.Context, args []string) error {
 		return err
 	}
 
+	if err := q.applyLimits(); err != nil {
+		return err
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		printError(err.Error(), "")
 		return err
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(*timeoutSec)*time.Second)
-	defer cancel()
-	client, db, err := connect(ctx, cfg, t.env, t.service)
+	ctx, c, done, err := open(parentCtx, cfg, t, q.timeout)
 	if err != nil {
 		printError(err.Error(), "Run `mongoquery list` to see configured targets")
 		return err
 	}
-	defer client.Disconnect(ctx)
+	defer done()
 
-	coll := db.Collection(t.collection)
-	opts := options.Find().SetLimit(int64(*limit)).SetSkip(*skip)
+	cmd := bson.D{{Key: "find", Value: t.collection}, {Key: "filter", Value: filter}, {Key: "limit", Value: int64(*limit)}}
+	if *skip > 0 {
+		cmd = append(cmd, bson.E{Key: "skip", Value: *skip})
+	}
 	if len(proj) > 0 {
-		opts.SetProjection(proj)
+		cmd = append(cmd, bson.E{Key: "projection", Value: proj})
 	}
 	if len(sortDoc) > 0 {
-		opts.SetSort(sortDoc)
+		cmd = append(cmd, bson.E{Key: "sort", Value: sortDoc})
+	}
+	if q.explain {
+		return c.explainOnly(ctx, "find", t, cmd, *format, q)
+	}
+	if !q.allowScan {
+		sample := len(filter) == 0 && len(sortDoc) == 0 && *skip <= sampleDocs && *limit <= sampleDocs
+		if !sample {
+			if err := c.checkScan(ctx, cmd); err != nil {
+				printError(failure("find", err, q.timeout), failureHelp(err, ""))
+				return err
+			}
+		}
+		if *count {
+			if err := c.checkScan(ctx, countCommand(t.collection, filter)); err != nil {
+				printError(failure("count", err, q.timeout), "Omit --count to retrieve documents without an exact total")
+				return err
+			}
+		}
 	}
 
-	cursor, err := coll.Find(ctx, filter, opts)
+	cursor, err := c.runCursor(ctx, cmd)
 	if err != nil {
-		printError(fmt.Sprintf("find failed: %s", err), "Verify collection name with `mongoquery collections`")
+		printError(failure("find", err, q.timeout), failureHelp(err, "Verify collection name with `mongoquery collections`"))
 		return err
 	}
 	defer cursor.Close(ctx)
 	docs, err := collectDocuments(ctx, cursor, *limit)
 	if err != nil {
-		printError(fmt.Sprintf("decode failed: %s", err), "")
+		printError(failure("find", err, q.timeout), failureHelp(err, ""))
 		return err
 	}
 
 	totalI := -1
 	if *count {
-		total, err := coll.CountDocuments(ctx, filter)
+		total, err := c.count(ctx, t.collection, filter)
 		if err != nil {
-			printError(fmt.Sprintf("count failed: %s", err), "Omit --count to retrieve documents without an exact total")
+			printError(failure("count", err, q.timeout), failureHelp(err, "Omit --count to retrieve documents without an exact total"))
 			return err
 		}
 		totalI = int(total)
@@ -268,7 +266,7 @@ func cmdFind(parentCtx context.Context, args []string) error {
 
 	if len(docs) == 0 {
 		printHelp(
-			fmt.Sprintf("0 documents in %s.%s match the filter", db.Name(), t.collection),
+			fmt.Sprintf("0 documents in %s.%s match the filter", c.db.Name(), t.collection),
 			"Run `mongoquery collections --env "+t.env+" --service "+t.service+"` to verify the collection",
 		)
 		return nil
@@ -298,7 +296,9 @@ func findUsage() {
 	o.line("  --fields a,b,c       restrict displayed top-level fields")
 	o.line("  --full               disable string truncation")
 	o.line("  --format text|json   output format, default text")
-	o.line("  --timeout N          seconds, default 30")
+	o.line("  --timeout N          seconds, default 30 (enforced by the server too)")
+	o.line("  --explain            show the query plan without running the query")
+	o.line("  --allow-scan         run even if it scans a collection over 1 GB")
 	o.line("examples:")
 	o.line("  mongoquery find --env staging --service orders --collection users --query '{\"email\":\"x@y.com\"}'")
 	o.line("  mongoquery find --env production --service billing --collection invoices --sort '{\"createdAt\":-1}' --limit 5")
@@ -315,7 +315,8 @@ func cmdAggregate(parentCtx context.Context, args []string) error {
 	fields := fs.String("fields", "", "comma-separated top-level fields to display")
 	full := fs.Bool("full", false, "do not truncate string values")
 	format := fs.String("format", "text", "output format: text or canonical Extended JSON (json)")
-	timeoutSec := fs.Int("timeout", 60, "query timeout in seconds")
+	var q queryFlags
+	registerQuery(fs, &q, 60)
 	fs.Usage = func() {
 		o := newOut()
 		o.line("usage: mongoquery aggregate --env <env> --service <svc> --collection <c> --pipeline JSON [flags]")
@@ -325,7 +326,9 @@ func cmdAggregate(parentCtx context.Context, args []string) error {
 		o.line("  --fields a,b,c    restrict displayed top-level fields")
 		o.line("  --full            disable string truncation")
 		o.line("  --format text|json output format, default text")
-		o.line("  --timeout N       seconds, default 60")
+		o.line("  --timeout N       seconds, default 60 (enforced by the server too)")
+		o.line("  --explain         show the query plan without running the query")
+		o.line("  --allow-scan      run even if it scans a collection over 1 GB")
 		o.line("forbidden stages: $out, $merge")
 		o.line("forbidden operators: $where, $function, $accumulator")
 		o.line("example:")
@@ -337,7 +340,7 @@ func cmdAggregate(parentCtx context.Context, args []string) error {
 	if err := validateFormat(*format); err != nil {
 		return err
 	}
-	if err := validateBounds(*timeoutSec, *limit, 0); err != nil {
+	if err := validateBounds(q.timeout, *limit, 0); err != nil {
 		printError(err.Error(), "")
 		return err
 	}
@@ -360,31 +363,41 @@ func cmdAggregate(parentCtx context.Context, args []string) error {
 		return err
 	}
 
+	if err := q.applyLimits(); err != nil {
+		return err
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		printError(err.Error(), "")
 		return err
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(*timeoutSec)*time.Second)
-	defer cancel()
-	client, db, err := connect(ctx, cfg, t.env, t.service)
+	ctx, c, done, err := open(parentCtx, cfg, t, q.timeout)
 	if err != nil {
 		printError(err.Error(), "Run `mongoquery list` to see configured targets")
 		return err
 	}
-	defer client.Disconnect(ctx)
+	defer done()
 
-	coll := db.Collection(t.collection)
-	cursor, err := coll.Aggregate(ctx, pipe)
+	cmd := aggregateCommand(t.collection, pipe)
+	if q.explain {
+		return c.explainOnly(ctx, "aggregate", t, cmd, *format, q)
+	}
+	if !q.allowScan {
+		if err := c.checkPipeline(ctx, t.collection, pipe, *limit); err != nil {
+			printError(failure("aggregate", err, q.timeout), failureHelp(err, ""))
+			return err
+		}
+	}
+	cursor, err := c.runCursor(ctx, cmd)
 	if err != nil {
-		printError(fmt.Sprintf("aggregate failed: %s", err), "Verify pipeline syntax against the MongoDB docs")
+		printError(failure("aggregate", err, q.timeout), failureHelp(err, "Verify pipeline syntax against the MongoDB docs"))
 		return err
 	}
 	defer cursor.Close(ctx)
 
 	docs, err := collectDocuments(ctx, cursor, *limit)
 	if err != nil {
-		printError(fmt.Sprintf("read results failed: %s", err), "")
+		printError(failure("aggregate", err, q.timeout), failureHelp(err, ""))
 		return err
 	}
 
@@ -420,11 +433,14 @@ func cmdCount(parentCtx context.Context, args []string) error {
 	registerTarget(fs, &t, true)
 	query := fs.String("query", "{}", "filter as MongoDB Extended JSON")
 	format := fs.String("format", "text", "output format: text or canonical Extended JSON (json)")
-	timeoutSec := fs.Int("timeout", 30, "query timeout in seconds")
+	var q queryFlags
+	registerQuery(fs, &q, 30)
 	fs.Usage = func() {
 		o := newOut()
 		o.line("usage: mongoquery count --env <env> --service <svc> --collection <c> [--query JSON]")
-		o.line("  --timeout N       seconds, default 30")
+		o.line("  --timeout N       seconds, default 30 (enforced by the server too)")
+		o.line("  --explain         show the query plan without running the query")
+		o.line("  --allow-scan      run even if it scans a collection over 1 GB")
 		o.line("  --format text|json output format, default text")
 		o.line("example:")
 		o.line("  mongoquery count --env staging --service orders --collection users --query '{\"active\":true}'")
@@ -435,7 +451,7 @@ func cmdCount(parentCtx context.Context, args []string) error {
 	if err := validateFormat(*format); err != nil {
 		return err
 	}
-	if err := validateBounds(*timeoutSec, 1, 0); err != nil {
+	if err := validateBounds(q.timeout, 1, 0); err != nil {
 		printError(err.Error(), "")
 		return err
 	}
@@ -452,31 +468,65 @@ func cmdCount(parentCtx context.Context, args []string) error {
 		printError(err.Error(), "")
 		return err
 	}
+	if err := q.applyLimits(); err != nil {
+		return err
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		printError(err.Error(), "")
 		return err
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(*timeoutSec)*time.Second)
-	defer cancel()
-	client, db, err := connect(ctx, cfg, t.env, t.service)
+	ctx, c, done, err := open(parentCtx, cfg, t, q.timeout)
 	if err != nil {
 		printError(err.Error(), "")
 		return err
 	}
-	defer client.Disconnect(ctx)
-	n, err := db.Collection(t.collection).CountDocuments(ctx, filter)
+	defer done()
+	cmd := countCommand(t.collection, filter)
+	if q.explain {
+		return c.explainOnly(ctx, "count", t, cmd, *format, q)
+	}
+	if !q.allowScan {
+		if err := c.checkScan(ctx, cmd); err != nil {
+			if isScan(err) && len(filter) == 0 {
+				return c.estimateCount(ctx, t, *format, q)
+			}
+			printError(failure("count", err, q.timeout), failureHelp(err, ""))
+			return err
+		}
+	}
+	n, err := c.count(ctx, t.collection, filter)
 	if err != nil {
-		printError(fmt.Sprintf("count failed: %s", err), "")
+		printError(failure("count", err, q.timeout), failureHelp(err, ""))
 		return err
 	}
 	if *format == "json" {
-		return writeJSON(os.Stdout, bson.D{{Key: "collection", Value: db.Name() + "." + t.collection}, {Key: "matched", Value: n}})
+		return writeJSON(os.Stdout, bson.D{{Key: "collection", Value: c.db.Name() + "." + t.collection}, {Key: "matched", Value: n}})
 	}
 	o := newOut()
 	o.line("count:")
-	o.line("  collection: %s.%s", db.Name(), t.collection)
+	o.line("  collection: %s.%s", c.db.Name(), t.collection)
 	o.line("  matched: %d", n)
+	return nil
+}
+
+// estimateCount answers an unfiltered count of a big collection from its
+// metadata. It names the number estimate, never matched, so it can't pass for
+// an exact count.
+func (c *conn) estimateCount(ctx context.Context, t targetFlags, format string, q queryFlags) error {
+	n, err := c.db.Collection(t.collection).EstimatedDocumentCount(ctx)
+	if err != nil {
+		printError(failure("count", err, q.timeout), failureHelp(err, ""))
+		return err
+	}
+	if format == "json" {
+		return writeJSON(os.Stdout, bson.D{{Key: "collection", Value: c.db.Name() + "." + t.collection}, {Key: "estimate", Value: n}})
+	}
+	o := newOut()
+	o.line("count:")
+	o.line("  collection: %s.%s", c.db.Name(), t.collection)
+	o.line("  estimate: %d", n)
+	printHelp("Estimated from metadata: an exact count would scan a collection over 1 GB")
 	return nil
 }
 
@@ -490,13 +540,16 @@ func cmdDistinct(parentCtx context.Context, args []string) error {
 	query := fs.String("query", "{}", "filter as MongoDB Extended JSON")
 	format := fs.String("format", "text", "output format: text or canonical Extended JSON (json)")
 	limit := fs.Int("limit", 100, "max values to display; server still computes all distinct values")
-	timeoutSec := fs.Int("timeout", 30, "query timeout in seconds")
+	var q queryFlags
+	registerQuery(fs, &q, 30)
 	fs.Usage = func() {
 		o := newOut()
 		o.line("usage: mongoquery distinct --env <env> --service <svc> --collection <c> --field <f> [--query JSON]")
 		o.line("flags:")
 		o.line("  --limit N         max values displayed, default 100 (not a server-side limit)")
-		o.line("  --timeout N       seconds, default 30")
+		o.line("  --timeout N       seconds, default 30 (enforced by the server too)")
+		o.line("  --explain         show the query plan without running the query")
+		o.line("  --allow-scan      run even if it scans a collection over 1 GB")
 		o.line("  --format text|json output format, default text")
 		o.line("warning: MongoDB computes all distinct values; use a $group/$limit pipeline for high-cardinality fields")
 		o.line("example:")
@@ -508,7 +561,7 @@ func cmdDistinct(parentCtx context.Context, args []string) error {
 	if err := validateFormat(*format); err != nil {
 		return err
 	}
-	if err := validateBounds(*timeoutSec, *limit, 0); err != nil {
+	if err := validateBounds(q.timeout, *limit, 0); err != nil {
 		printError(err.Error(), "")
 		return err
 	}
@@ -529,28 +582,40 @@ func cmdDistinct(parentCtx context.Context, args []string) error {
 		printError(err.Error(), "")
 		return err
 	}
+	if err := q.applyLimits(); err != nil {
+		return err
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		printError(err.Error(), "")
 		return err
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(*timeoutSec)*time.Second)
-	defer cancel()
-	client, db, err := connect(ctx, cfg, t.env, t.service)
+	ctx, c, done, err := open(parentCtx, cfg, t, q.timeout)
 	if err != nil {
 		printError(err.Error(), "")
 		return err
 	}
-	defer client.Disconnect(ctx)
+	defer done()
 
-	res := db.Collection(t.collection).Distinct(ctx, *field, filter)
-	if err := res.Err(); err != nil {
-		printError(fmt.Sprintf("distinct failed: %s", err), "")
+	cmd := bson.D{{Key: "distinct", Value: t.collection}, {Key: "key", Value: *field}, {Key: "query", Value: filter}}
+	if q.explain {
+		return c.explainOnly(ctx, "distinct", t, cmd, *format, q)
+	}
+	if !q.allowScan {
+		if err := c.checkScan(ctx, cmd); err != nil {
+			printError(failure("distinct", err, q.timeout), failureHelp(err, ""))
+			return err
+		}
+	}
+	res, err := c.run(ctx, cmd)
+	if err != nil {
+		printError(failure("distinct", err, q.timeout), failureHelp(err, ""))
 		return err
 	}
-	var values []any
-	if err := res.Decode(&values); err != nil {
-		printError(fmt.Sprintf("decode failed: %s", err), "")
+	values, ok := get(res, "values").(bson.A)
+	if !ok {
+		err := fmt.Errorf("distinct failed: the server returned no values")
+		printError(err.Error(), "")
 		return err
 	}
 	total := len(values)
@@ -559,9 +624,6 @@ func cmdDistinct(parentCtx context.Context, args []string) error {
 		shown = *limit
 	}
 	if *format == "json" {
-		if values == nil {
-			values = []any{}
-		}
 		return writeJSON(os.Stdout, values[:shown])
 	}
 	o := newOut()
@@ -581,7 +643,8 @@ func cmdCollections(parentCtx context.Context, args []string) error {
 	fs := flag.NewFlagSet("collections", flag.ContinueOnError)
 	var t targetFlags
 	registerTarget(fs, &t, false)
-	timeoutSec := fs.Int("timeout", 15, "query timeout in seconds")
+	q := queryFlags{}
+	fs.IntVar(&q.timeout, "timeout", 15, "query timeout in seconds, enforced by the server too")
 	format := fs.String("format", "text", "output format: text or canonical Extended JSON (json)")
 	fs.Usage = func() {
 		o := newOut()
@@ -595,7 +658,7 @@ func cmdCollections(parentCtx context.Context, args []string) error {
 	if err := validateFormat(*format); err != nil {
 		return err
 	}
-	if err := validateBounds(*timeoutSec, 1, 0); err != nil {
+	if err := validateBounds(q.timeout, 1, 0); err != nil {
 		printError(err.Error(), "")
 		return err
 	}
@@ -603,22 +666,23 @@ func cmdCollections(parentCtx context.Context, args []string) error {
 		printError(err.Error(), "Run `mongoquery collections --help`")
 		return err
 	}
+	if err := q.applyLimits(); err != nil {
+		return err
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		printError(err.Error(), "")
 		return err
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(*timeoutSec)*time.Second)
-	defer cancel()
-	client, db, err := connect(ctx, cfg, t.env, t.service)
+	ctx, c, done, err := open(parentCtx, cfg, t, q.timeout)
 	if err != nil {
 		printError(err.Error(), "")
 		return err
 	}
-	defer client.Disconnect(ctx)
-	names, err := db.ListCollectionNames(ctx, bson.D{})
+	defer done()
+	names, err := c.db.ListCollectionNames(ctx, bson.D{})
 	if err != nil {
-		printError(fmt.Sprintf("listCollections failed: %s", err), "")
+		printError(failure("listCollections", err, q.timeout), "")
 		return err
 	}
 	if *format == "json" {
@@ -628,7 +692,7 @@ func cmdCollections(parentCtx context.Context, args []string) error {
 		return writeJSON(os.Stdout, names)
 	}
 	o := newOut()
-	o.line("collections[%d] in %s:", len(names), db.Name())
+	o.line("collections[%d] in %s:", len(names), c.db.Name())
 	for _, n := range names {
 		o.line("  - %s", n)
 	}

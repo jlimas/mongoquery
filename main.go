@@ -22,8 +22,21 @@ func run(args []string) (err error) {
 			err = nil
 		}
 	}()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// A signal cancels ctx, and the command then ends its query on the server.
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // as under nohup
+		signals = append(signals, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
+	l, err := loadLimits()
+	if err != nil {
+		printError(err.Error(), "")
+		return err
+	}
+	if l.exitWithParent {
+		go watchParent(ctx, stop, os.Getppid())
+	}
 	if len(args) == 0 {
 		return cmdHome(ctx)
 	}
