@@ -109,6 +109,7 @@ func (s *mongoStub) serve(conn net.Conn) {
 				bson.E{Key: "maxBsonObjectSize", Value: 16777216},
 				bson.E{Key: "maxMessageSizeBytes", Value: 48000000},
 				bson.E{Key: "maxWriteBatchSize", Value: 100000},
+				bson.E{Key: "logicalSessionTimeoutMinutes", Value: 30},
 			)
 		case "find", "aggregate":
 			s.mu.Lock()

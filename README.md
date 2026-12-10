@@ -10,7 +10,10 @@ Filters and pipelines are validated before they reach MongoDB, rejecting any ope
 - **Multi-environment config:** define named environments and services in a single YAML file
 - **Read-only by construction:** blocks `$out`, `$merge`, `$where`, `$function`, and `$accumulator` before the query is sent
 - **Readable output:** field projection, sort, limit, skip, and string truncation
-- **Configurable timeouts** per query
+- **Timeouts the server enforces too,** so a query never outlives its time limit
+- **Stopping the command stops the query:** Ctrl-C also ends it on the server
+- **No accidental full scans:** refuses to scan a collection over 1 GB unless you pass `--allow-scan`
+- **`--explain`** shows a query's plan without running it
 
 ## Install
 
@@ -43,7 +46,7 @@ verify it against `checksums.txt`, and put `mongoquery.exe` on your `PATH`.
 Binary installation and the Homebrew formula become available with the first
 published CalVer release. `mongoquery --version` shows the installed release.
 
-### From source (requires Go 1.27.4+)
+### From source (requires Go 1.27.5+)
 
 ```sh
 git clone https://github.com/jlimas/mongoquery.git
@@ -137,6 +140,8 @@ mongoquery find --env <env> --service <svc> --collection <c> [flags]
 | `--fields a,b,c` | — | restrict displayed top-level fields |
 | `--full` | — | disable string truncation |
 | `--timeout N` | `30` | query timeout in seconds |
+| `--explain` | — | show the query plan without running the query |
+| `--allow-scan` | — | run even if it scans a collection over 1 GB |
 
 ```sh
 mongoquery find --env staging --service orders --collection users \
@@ -157,6 +162,10 @@ mongoquery count --env staging --service orders --collection users \
   --query '{"active":true}'
 ```
 
+`count` also takes `--timeout` (default `30`), `--explain` and `--allow-scan`.
+Without a filter, counting a collection over 1 GB exactly would scan it, so the
+answer comes from its metadata and is labeled `estimate` instead of `matched`.
+
 ### Distinct values
 
 ```sh
@@ -169,6 +178,8 @@ mongoquery distinct --env <env> --service <svc> --collection <c> --field <field>
 | `--query JSON` | `{}` | filter to apply before computing distinct values |
 | `--limit N` | `100` | max values to display |
 | `--timeout N` | `30` | query timeout in seconds |
+| `--explain` | — | show the query plan without running the query |
+| `--allow-scan` | — | run even if it scans a collection over 1 GB |
 
 ```sh
 mongoquery distinct --env staging --service orders --collection orders --field status
@@ -192,6 +203,8 @@ mongoquery aggregate --env <env> --service <svc> --collection <c> --pipeline JSO
 | `--fields a,b,c` | — | restrict displayed top-level fields |
 | `--full` | — | disable string truncation |
 | `--timeout N` | `60` | query timeout in seconds |
+| `--explain` | — | show the query plan without running the query |
+| `--allow-scan` | — | run even if it scans a collection over 1 GB |
 
 Limits and timeouts must be positive; skip must be nonnegative. Aggregation
 `--limit` caps client-side output, not the work required by the pipeline. Put
@@ -203,6 +216,17 @@ unless `--count` is supplied.
 mongoquery aggregate --env staging --service orders --collection orders \
   --pipeline '[{"$match":{"status":"paid"}},{"$group":{"_id":"$userId","n":{"$sum":1}}}]'
 ```
+
+### Check a query's plan
+
+```sh
+mongoquery find --env production --service orders --collection orders \
+  --query '{"userId":42}' --explain
+```
+
+`find`, `aggregate`, `count` and `distinct` accept `--explain`. It prints the
+plan's stages, the indexes it uses and any full scans, without running the query.
+Add `--format json` for MongoDB's complete explain output.
 
 ### Per-subcommand help
 
@@ -229,7 +253,7 @@ mongoquery find --env staging --service orders --collection users \
 Find and aggregate return arrays of documents; distinct returns an array of
 values; collections returns an array of names. With `find --count`, the result
 is an object containing `results` and `total`. Count returns an object containing
-`collection` and `matched`. Empty result arrays are `[]`, not `null`.
+`collection` and `matched` (or `estimate`). Empty result arrays are `[]`, not `null`.
 
 Errors go to stderr and return a nonzero exit status. Subcommand `--help`
 succeeds without requiring configuration. Unknown positional arguments are
@@ -244,19 +268,50 @@ rejected; supply all query options as flags.
    - Operators in filters, projections, and pipelines: `$where`, `$function`, `$accumulator`
 2. **Connection-level enforcement** — use a database user with the `read` role only. The binary has no write operations (`InsertOne`, `UpdateMany`, etc.) and never will.
 
+### Load on the server
+
+- Reads go to a secondary when there is one. The command waits up to 5 s for a
+  replica set's secondaries to answer before it falls back to the primary.
+- `--timeout` covers the whole command. MongoDB gets it as `maxTimeMS`, so a query
+  ends on the server even if `mongoquery` is killed or loses its connection.
+- On Ctrl-C, `SIGTERM`, `SIGHUP` or a timeout, `mongoquery` also ends the query on
+  the server right away.
+- Before a query runs, its plan is checked. A full scan of a collection over 1 GB
+  (uncompressed) is refused, and so is a `$lookup`, `$graphLookup` or `$unionWith`
+  into one, unless a full index (not sparse or partial) serves the join.
+  `--allow-scan` skips the check. If the plan or the size can't be read, the query
+  runs, within its time limit.
+- A query that uses an index can still be heavy: a wide range reads a lot.
+
+### Running it for someone else
+
+When a script, an SSH forced command or an AI agent's tool runner calls
+`mongoquery`, set limits in its environment. Flags can't lift them, and a value
+that can't be read is an error.
+
+| Variable | Effect |
+| --- | --- |
+| `MONGOQUERY_MAX_TIMEOUT=60` | lowers any longer `--timeout` to this many seconds |
+| `MONGOQUERY_ALLOW_SCAN=false` | refuses `--allow-scan` |
+| `MONGOQUERY_EXIT_WITH_PARENT=true` | stops, and ends the query, when the parent process goes away (Linux and macOS) |
+
+The last one is for callers whose disconnect doesn't reach `mongoquery` as a
+signal, such as an SSH session without a terminal.
+
 ## Development
 
 ```sh
 make fmt         # go fmt
 make vet         # go vet
 make test        # go test
+make test-mongo  # go test against a throwaway MongoDB in Docker
 make vuln        # govulncheck (version managed in go.mod)
 make tidy        # go mod tidy
 make clean       # remove built binary
 ```
 
-CI uses the Go version in `go.mod` and runs formatting, vet, race tests, builds,
-and vulnerability scanning. Dependabot checks Go modules (including development
+CI uses the Go version in `go.mod` and runs formatting, vet, race tests (also
+against a real MongoDB), builds, and vulnerability scanning. Dependabot checks Go modules (including development
 tools) and GitHub Actions weekly.
 
 ## Releases

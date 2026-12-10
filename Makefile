@@ -5,8 +5,9 @@ CONFIG := $(if $(MONGOQUERY_CONFIG),$(MONGOQUERY_CONFIG),$(HOME)/.mongoquery.yam
 GO ?= go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w
+MONGO_IMAGE ?= mongo:8
 
-.PHONY: all build install uninstall run tidy fmt vet test vuln clean config help
+.PHONY: all build install uninstall run tidy fmt vet test test-mongo vuln clean config help
 
 all: build
 
@@ -36,6 +37,10 @@ vet:
 test:
 	$(GO) test ./...
 
+# Use MONGO_IMAGE=mongo:7 for another version.
+test-mongo:
+	MONGO_IMAGE=$(MONGO_IMAGE) GO=$(GO) sh testdata/test-mongo.sh
+
 vuln:
 	$(GO) tool govulncheck ./...
 
@@ -60,6 +65,7 @@ help:
 	@echo "  fmt        go fmt"
 	@echo "  vet        go vet"
 	@echo "  test       go test"
+	@echo "  test-mongo go test against a throwaway MongoDB in Docker"
 	@echo "  vuln       scan reachable dependencies for known vulnerabilities"
 	@echo "  clean      remove built binary"
 	@echo "  config     seed ~/.mongoquery.yaml from example"
